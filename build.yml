@@ -1,0 +1,188 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/khuram/namaz
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.khuram.namaz'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.khuram.namaz'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY"/>
+              <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>
+              <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+              <application android:label="نماز سائلنٹ" android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <receiver android:name=".Restore" android:exported="false">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/khuram/namaz/Restore.java <<'EOF'
+          package com.khuram.namaz;
+          import android.app.*;
+          import android.content.*;
+          import android.media.AudioManager;
+
+          public class Restore extends BroadcastReceiver {
+              static SharedPreferences prefs(Context c) { return c.getSharedPreferences("p", 0); }
+
+              static PendingIntent pending(Context c) {
+                  return PendingIntent.getBroadcast(c, 1, new Intent(c, Restore.class),
+                          PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+              }
+
+              static void schedule(Context c, long end) {
+                  prefs(c).edit().putLong("end", end).apply();
+                  c.getSystemService(AlarmManager.class)
+                          .setAlarmClock(new AlarmManager.AlarmClockInfo(end, null), pending(c));
+              }
+
+              static void normal(Context c) {
+                  c.getSystemService(AlarmManager.class).cancel(pending(c));
+                  prefs(c).edit().remove("end").apply();
+                  c.getSystemService(AudioManager.class).setRingerMode(AudioManager.RINGER_MODE_NORMAL);
+              }
+
+              @Override public void onReceive(Context c, Intent i) {
+                  if (Intent.ACTION_BOOT_COMPLETED.equals(i.getAction())) {
+                      long end = prefs(c).getLong("end", 0);
+                      if (end == 0) return;
+                      if (end > System.currentTimeMillis()) schedule(c, end);
+                      else normal(c);
+                  } else normal(c);
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/khuram/namaz/MainActivity.java <<'EOF'
+          package com.khuram.namaz;
+          import android.app.*;
+          import android.content.Intent;
+          import android.media.AudioManager;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.text.InputType;
+          import android.view.*;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+              TextView status;
+              EditText minutes;
+              final Handler handler = new Handler(Looper.getMainLooper());
+              final Runnable tick = new Runnable() {
+                  public void run() {
+                      long left = (Restore.prefs(MainActivity.this).getLong("end", 0)
+                              - System.currentTimeMillis()) / 1000;
+                      status.setText(left > 0
+                              ? String.format("باقی وقت %02d:%02d", left / 60, left % 60)
+                              : "فون نارمل ہے");
+                      handler.postDelayed(this, 1000);
+                  }
+              };
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setGravity(Gravity.CENTER);
+                  box.setPadding(48, 48, 48, 48);
+                  status = new TextView(this);
+                  status.setTextSize(30);
+                  status.setGravity(Gravity.CENTER);
+                  box.addView(status);
+                  minutes = new EditText(this);
+                  minutes.setInputType(InputType.TYPE_CLASS_NUMBER);
+                  minutes.setGravity(Gravity.CENTER);
+                  minutes.setText(String.valueOf(Restore.prefs(this).getInt("min", 15)));
+                  box.addView(minutes);
+                  button(box, "سائلنٹ کریں (اوپر منٹ لکھیں)", v -> silent());
+                  button(box, "+5 منٹ", v -> {
+                      long end = Restore.prefs(this).getLong("end", 0);
+                      if (end > System.currentTimeMillis()) Restore.schedule(this, end + 300000);
+                  });
+                  button(box, "ابھی نارمل کریں", v -> { if (allowed()) Restore.normal(this); });
+                  setContentView(box);
+              }
+
+              void button(LinearLayout box, String text, View.OnClickListener l) {
+                  Button x = new Button(this);
+                  x.setText(text);
+                  x.setOnClickListener(l);
+                  box.addView(x);
+              }
+
+              boolean allowed() {
+                  if (getSystemService(NotificationManager.class).isNotificationPolicyAccessGranted()) return true;
+                  Toast.makeText(this, "پہلے اس ایپ کو Do Not Disturb کی اجازت دیں", Toast.LENGTH_LONG).show();
+                  startActivity(new Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS));
+                  return false;
+              }
+
+              void silent() {
+                  if (!allowed()) return;
+                  int m;
+                  try { m = Integer.parseInt(minutes.getText().toString()); }
+                  catch (NumberFormatException e) { m = 15; }
+                  if (m < 1) m = 15;
+                  Restore.prefs(this).edit().putInt("min", m).apply();
+                  Restore.schedule(this, System.currentTimeMillis() + m * 60000L);
+                  getSystemService(AudioManager.class).setRingerMode(AudioManager.RINGER_MODE_SILENT);
+              }
+
+              @Override protected void onResume() { super.onResume(); handler.post(tick); }
+              @Override protected void onPause() { super.onPause(); handler.removeCallbacks(tick); }
+          }
+          EOF
+      - name: Build
+        run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: namaz-silent-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+      - name: Publish APK to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk namaz-silent.apk
+          gh release create apk-v1 namaz-silent.apk --title "Namaz Silent APK" --notes "Auto-built by GitHub Actions" || gh release upload apk-v1 namaz-silent.apk --clobber
